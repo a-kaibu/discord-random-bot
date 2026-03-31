@@ -1,6 +1,8 @@
 package main
 
 import (
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"math/rand"
@@ -10,12 +12,17 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/bwmarrin/discordgo"
 )
 
-const version = "1.0"
+const version = "1.6.0"
+
+func cryptoSeed() int64 {
+	var b [8]byte
+	cryptorand.Read(b[:])
+	return int64(binary.LittleEndian.Uint64(b[:]))
+}
 
 func main() {
 	token := os.Getenv("DISCORD_TOKEN")
@@ -119,7 +126,7 @@ func membersWithRole(members []*discordgo.Member, roleID string) []string {
 	return ids
 }
 
-func parseTargets(s *discordgo.Session, guildID, botID, input string) (candidates []string, count int, err error) {
+func parseTargets(s *discordgo.Session, guildID, botID, input string) (candidates []string, count int, memberCache []*discordgo.Member, err error) {
 	count = 1
 	seen := map[string]bool{}
 
@@ -132,17 +139,16 @@ func parseTargets(s *discordgo.Session, guildID, botID, input string) (candidate
 	}
 
 	needMembers := strings.Contains(input, "@everyone") || roleMentionRe.MatchString(input)
-	var allMembers []*discordgo.Member
 	if needMembers {
-		allMembers, err = fetchAllMembers(s, guildID)
+		memberCache, err = fetchAllMembers(s, guildID)
 		if err != nil {
-			return nil, 0, fmt.Errorf("メンバー取得に失敗: %w", err)
+			return nil, 0, nil, fmt.Errorf("メンバー取得に失敗: %w", err)
 		}
 	}
 
 	// @everyone
 	if strings.Contains(input, "@everyone") {
-		for _, m := range allMembers {
+		for _, m := range memberCache {
 			add(m.User.ID)
 		}
 	}
@@ -150,14 +156,13 @@ func parseTargets(s *discordgo.Session, guildID, botID, input string) (candidate
 	// Role mentions <@&ID>
 	for _, m := range roleMentionRe.FindAllStringSubmatch(input, -1) {
 		roleID := m[1]
-		for _, uid := range membersWithRole(allMembers, roleID) {
+		for _, uid := range membersWithRole(memberCache, roleID) {
 			add(uid)
 		}
 	}
 
 	// User mentions <@ID>
 	for _, m := range userMentionRe.FindAllStringSubmatch(input, -1) {
-		// Skip role mentions that were already matched
 		add(m[1])
 	}
 
@@ -171,7 +176,41 @@ func parseTargets(s *discordgo.Session, guildID, botID, input string) (candidate
 	return
 }
 
-func lottery(candidates []string, count int) string {
+// resolveNames bulk-fetches display names for all candidates.
+// Uses the member list already fetched for @everyone/@role, falls back to GuildMember API.
+func resolveNames(s *discordgo.Session, guildID string, candidates []string, memberCache []*discordgo.Member) []string {
+	// Build lookup from cache
+	cacheMap := make(map[string]*discordgo.Member, len(memberCache))
+	for _, m := range memberCache {
+		if m.User != nil {
+			cacheMap[m.User.ID] = m
+		}
+	}
+
+	names := make([]string, len(candidates))
+	for i, id := range candidates {
+		if m, ok := cacheMap[id]; ok {
+			if m.Nick != "" {
+				names[i] = m.Nick
+			} else {
+				names[i] = m.User.Username
+			}
+			continue
+		}
+		// Fallback: individual API call
+		m, err := s.GuildMember(guildID, id)
+		if err == nil && m.Nick != "" {
+			names[i] = m.Nick
+		} else if err == nil && m.User != nil {
+			names[i] = m.User.Username
+		} else {
+			names[i] = id
+		}
+	}
+	return names
+}
+
+func lottery(names []string, candidates []string, count int) string {
 	if len(candidates) == 0 {
 		return "⚠️ 抽選対象のユーザーがいないよ"
 	}
@@ -179,7 +218,7 @@ func lottery(candidates []string, count int) string {
 		return fmt.Sprintf("⚠️ 当選人数 (%d) が候補者数 (%d) を超えてるよ", count, len(candidates))
 	}
 
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	r := rand.New(rand.NewSource(cryptoSeed()))
 	r.Shuffle(len(candidates), func(a, b int) {
 		candidates[a], candidates[b] = candidates[b], candidates[a]
 	})
@@ -187,10 +226,16 @@ func lottery(candidates []string, count int) string {
 
 	var sb strings.Builder
 	sb.WriteString("🍡 **抽選結果** 🍡\n")
-	sb.WriteString(fmt.Sprintf("%d 人から %d 人を選びました！\n\n", len(candidates), count))
+	sb.WriteString(fmt.Sprintf("%d 人から %d 人を選びました！\n\n", len(names), count))
 	for i, id := range winners {
 		sb.WriteString(fmt.Sprintf("%d. <@%s>\n", i+1, id))
 	}
+	sb.WriteString("\n```\n")
+	sb.WriteString(fmt.Sprintf("候補者 (%d人):\n", len(names)))
+	for _, name := range names {
+		sb.WriteString(fmt.Sprintf("  %s\n", name))
+	}
+	sb.WriteString("```")
 	return sb.String()
 }
 
@@ -204,6 +249,11 @@ func onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
 }
 
 func handleRandom(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	// Defer immediately to avoid 3s timeout
+	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+	})
+
 	data := i.ApplicationCommandData()
 	var input string
 	for _, opt := range data.Options {
@@ -212,22 +262,22 @@ func handleRandom(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		}
 	}
 
-	candidates, count, err := parseTargets(s, i.GuildID, s.State.User.ID, input)
+	candidates, count, memberCache, err := parseTargets(s, i.GuildID, s.State.User.ID, input)
 	if err != nil {
-		respondInteraction(s, i, "⚠️ "+err.Error())
+		followup(s, i, "⚠️ "+err.Error())
 		return
 	}
 
-	respondInteraction(s, i, lottery(candidates, count))
+	names := resolveNames(s, i.GuildID, candidates, memberCache)
+	followup(s, i, lottery(names, candidates, count))
 }
 
-func respondInteraction(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
-	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{Content: content},
+func followup(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
+	_, err := s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+		Content: content,
 	})
 	if err != nil {
-		log.Printf("Error responding to interaction: %v", err)
+		log.Printf("Error sending followup: %v", err)
 	}
 }
 
